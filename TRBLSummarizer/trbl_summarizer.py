@@ -328,6 +328,7 @@ PULSE_DATE_TYPES = [
     ABANDONED,
 ]
 SUMMARY_NUMERIC_COLS = ["Site ID", "Altitude", "Number of Recordings"]
+INT_COLS = ["Site ID", "Number of Recordings"]
 
 PHASE_MALE_CHORUS = "Settlement"
 PHASE_INC = "Incubation"
@@ -501,7 +502,9 @@ def get_target_sites() -> list:
     # Load the list of unique site names, keep just the 'Name' column, and then convert that to a list
     # all_sites = pd.read_csv(ALL_FILE, usecols = ["Name", "Skip Site", "Comment for Skip Site"], skiprows=SHEET_HEADER_SIZE)
     all_sites_and_cols = load_all_file()
-    all_sites = all_sites_and_cols[["Name", "Skip Site", "Comment for Skip Site"]]
+    
+    #TODO Update this to the new duplicate logic
+    all_sites = all_sites_and_cols[["Name", "Skip Site", "comment_for_breeding_group"]]
     # Clean it up. Only keep names that start with a 4-digit number and are not to be skipped.
     filtered_sites = all_sites.loc[
         (all_sites["Skip Site"] != "Y") & (all_sites["Name"].str.startswith("20")),
@@ -767,11 +770,14 @@ def load_summary_data() -> pd.DataFrame:
     # Load the summary data and prep it for graphing.
     df = pd.read_csv(INPUT_CSV, skiprows=ALL_SHEET_HEADER_SIZE)
 
-    # Convert numeric columns to integers. As above, you have to force it this way if the types vary.
-    # Empty values or strings are converted to NaN
-    df[SUMMARY_NUMERIC_COLS] = df[SUMMARY_NUMERIC_COLS].apply(pd.to_numeric, errors="coerce")
-    df[SUMMARY_NUMERIC_COLS] = df[SUMMARY_NUMERIC_COLS].astype(pd.Int64Dtype())  # Keeps NaNs
+    # # Convert numeric columns to integers. As above, you have to force it this way if the types vary.
+    # # Empty values or strings are converted to NaN
+    # df[SUMMARY_NUMERIC_COLS] = df[SUMMARY_NUMERIC_COLS].apply(pd.to_numeric, errors="coerce")
+    # df[SUMMARY_NUMERIC_COLS] = df[SUMMARY_NUMERIC_COLS].astype(pd.Int64Dtype())  # Keeps NaNs
 
+    df[SUMMARY_NUMERIC_COLS] = df[SUMMARY_NUMERIC_COLS].apply(pd.to_numeric, errors="coerce")
+    for col in INT_COLS:
+        df[col] = df[col].astype("Int64")
     return df
 
 
@@ -4629,10 +4635,11 @@ def main():
                 unsafe_allow_html=True,
             )
 
-        if not pd.isna(summary_row["Skip Site"].item()):
-            st.write(
-                f":red-background[Duplicate site: {summary_row['Comment for Skip Site'].item()}]"
-            )
+        #TODO Update this for the new duplicate logic
+        # if not pd.isna(summary_row["Skip Site"].item()):
+        #     st.write(
+        #         f":red-background[Duplicate site: {summary_row['Comment for Skip Site'].item()}]"
+        #     )
 
         if len(error_msgs):
             for error_msg in error_msgs:
