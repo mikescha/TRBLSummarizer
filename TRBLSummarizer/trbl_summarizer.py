@@ -4184,8 +4184,9 @@ def print_breeding_data_table(site, key_dates) -> bool:
         .custom-table {{
             width: auto;
             border-collapse: collapse;
-            font-family: sans-serif;
-            font-size: 10.5px;
+            font-family: inherit;
+            font-variant-numeric: tabular-nums;
+            font-size: 13px;
             line-height: 1.2;
             color: #111111;
             background-color: #FFFFFF;
@@ -4193,6 +4194,7 @@ def print_breeding_data_table(site, key_dates) -> bool:
         .custom-table th {{
             background-color: #E5E7EB;
             color: #111111;
+            font-size: 16px;
             font-weight: 700;
             text-align: center;
             padding: 3px 8px;
@@ -4227,6 +4229,92 @@ def print_breeding_data_table(site, key_dates) -> bool:
     st.html(html_table)
 
     return True  # Return True if the table was successfully displayed
+
+
+def create_and_print_raw_data_table(
+        rec_norm, 
+        pt_manual, pt_mini_manual, pt_pm, 
+        pt_edge, edge_recs_per_day, 
+        weather_by_type) -> pd.DataFrame:
+    # Show the table with all the raw data
+    song_labels = {
+        data_col[MALE_SONG]: "Male",
+        data_col[COURT_SONG]: "Chorus",
+        data_col[ALTSONG2]: "Female",
+        data_col[ALTSONG1]: "Nestling",
+    }
+    edge_labels = {
+        data_col[TAG_P1N]: "P1N",
+        data_col[TAG_P2N]: "P2N",
+        data_col[TAG_P3N]: "P3N",
+        data_col[TAG_P4N]: "P4N",
+    }
+
+    # 1. Collect all table segments and concatenate once
+    parts = [
+        rec_norm.rename("D-Hrs"),
+        make_final_pt(pt_manual, SONG_COLS, {k: f"M-{v}" for k, v in song_labels.items()}),
+        make_final_pt(pt_mini_manual, SONG_COLS, {k: f"MM-{v}" for k, v in song_labels.items()}),
+        make_final_pt(pt_pm, PM_SONG_TYPES, pm_friendly_names),
+    ]
+
+    if len(edge_recs_per_day):
+        parts.extend([
+            edge_recs_per_day.rename("Edge D-Hrs"),
+            make_final_pt(pt_edge, EDGE_COLS, edge_labels),
+        ])
+
+    if len(weather_by_type):
+        parts.append(
+            pd.DataFrame({t: weather_by_type[t]["value"] for t in WEATHER_COLS})
+        )
+
+    df_display = (
+        pd.concat(parts, axis=1, sort=True)
+        .reset_index()
+        .rename(columns={"index": DATE_COL})
+    )
+    df_display[DATE_COL] = pd.to_datetime(df_display[DATE_COL], errors="coerce")
+
+    # 2. Format values for display (preserves string "0"s so st.dataframe doesn't render "None")
+    float_cols = {"PRCP", "prcp"}  # Add "D-Hrs", "Edge D-Hrs" here if you want their decimals preserved
+    for col in df_display.columns:
+        if col == DATE_COL:
+            continue
+        numeric_col: pd.Series = pd.to_numeric(df_display[col], errors="coerce")  # type: ignore[assignment]
+        if col in float_cols:
+            df_display[col] = numeric_col
+        else:
+            df_display[col] = (
+                numeric_col.round().astype("Int64").astype("string").fillna("0")
+            )
+
+    # 3. Build column_config cleanly
+    configs = {
+        DATE_COL: st.column_config.DateColumn(format="MM/DD/YY", alignment="center"),
+        **{
+            col: (
+                st.column_config.NumberColumn(format="%.1f", alignment="center")
+                if col in float_cols
+                else st.column_config.Column(alignment="center", width=None)
+            )
+            for col in df_display.columns
+            if col != DATE_COL
+        },
+    }
+
+    st.markdown(
+        "**Detection state legend:**  \n"
+        "🟩 C = confident/connection day; 🟨 B = bridge day; 🟥 X = break day."
+    )
+    st.dataframe(
+        df_display.style.apply(style_detection_states, axis=None),
+        column_config=configs,
+        hide_index=True,
+        width="stretch",
+    )
+    return df_display
+
 
 
 def do_pattern_matching(
@@ -4949,136 +5037,11 @@ def main():
     if not make_all_graphs and len(df_site):
         # Show the table with all the raw data
         with st.expander("See raw data"):
-            report_df = pd.DataFrame()
-
-            # Add the hrs/day normalization as the first column
-            report_df = pd.concat(
-                [
-                    report_df,
-                    rec_norm.rename("D-Hrs").to_frame(),
-                ],
-                axis=1,
-            )
-
-            friendly_names = {
-                data_col[MALE_SONG]: "M-Male",
-                data_col[COURT_SONG]: "M-Chorus",
-                data_col[ALTSONG2]: "M-Female",
-                data_col[ALTSONG1]: "M-Nestling",
-            }
-            report_df = pd.concat(
-                [report_df, make_final_pt(pt_manual, SONG_COLS, friendly_names)],
-                axis=1, sort=True,
-            )
-
-            friendly_names = {
-                data_col[MALE_SONG]: "MM-Male",
-                data_col[COURT_SONG]: "MM-Chorus",
-                data_col[ALTSONG2]: "MM-Female",
-                data_col[ALTSONG1]: "MM-Nestling",
-            }
-            report_df = pd.concat(
-                [
-                    report_df,
-                    make_final_pt(pt_mini_manual, SONG_COLS, friendly_names),
-                ],
-                axis=1,
-            )
-
-            # Pattern Matching -- to see the raw insect data too change PM_SONG_TYPES to PM_FILE_TYPES
-            report_df = pd.concat(
-                [report_df, make_final_pt(pt_pm, PM_SONG_TYPES, pm_friendly_names)],
-                axis=1,
-            )
-
-            # add number of detection hrs/day for edge tags and the tags
-            friendly_names = {
-                data_col[TAG_P1N]: "P1N",
-                data_col[TAG_P2N]: "P2N",
-                data_col[TAG_P3N]: "P3N",
-                data_col[TAG_P4N]: "P4N",
-            }
-            # Edge detection hours per day
-            if len(edge_recs_per_day):
-                report_df = pd.concat(
-                    [
-                        report_df,
-                        edge_recs_per_day.rename("Edge D-Hrs").to_frame(),
-                    ],
-                    axis=1,
-                )
-                # Edge detections
-                report_df = pd.concat(
-                    [report_df, make_final_pt(pt_edge, EDGE_COLS, friendly_names)],
-                    axis=1,
-                )
-
-            # Add weather at the end
-            if len(weather_by_type):
-                weather_data = pd.DataFrame()
-                for t in WEATHER_COLS:
-                    weather_data = pd.concat(
-                        [weather_data, weather_by_type[t]["value"]], axis=1
-                    )
-                    weather_data.rename(columns={"value": t}, inplace=True)
-                    if t != WEATHER_PRCP:
-                        weather_data[t] = weather_data[t].fillna(0).astype(int)
-                report_df = pd.concat([report_df, weather_data], axis=1)
-
-            ### Formatting for display
-            # Pop the index out cleanly as 'Date' right from the start
-            df_display = report_df.reset_index().rename(columns={"index": DATE_COL})
-
-            # Set the Date column type once
-            df_display[DATE_COL] = pd.to_datetime(df_display[DATE_COL], errors="coerce")
-
-            # 1. Isolate non-date columns
-            non_date_cols = [c for c in df_display.columns if c != DATE_COL]
-
-            # 2. Process data types cleanly
-            for c in non_date_cols:
-                if c in ["PRCP", "prcp"]:
-                    df_display[c] = pd.to_numeric(df_display[c], errors="coerce")
-                else:
-                    # Step A: Coerce to numeric and force into the integer type to strip decimals
-                    int_series = pd.to_numeric(df_display[c], errors="coerce").astype("Int64")
-
-                    # Step B: Flip to a string and swap out <NA> for an absolute empty string ""
-                    # This bypasses Streamlit's "None" canvas text rendering bug completely!
-                    df_display[c] = int_series.astype("string").fillna("0")
-
-            # 3. Generate column configurations dynamically using a dictionary comprehension
-            configs = {
-                col: (
-                    st.column_config.DateColumn(format="MM/DD/YY", alignment="center")
-                    if col == DATE_COL
-                    else st.column_config.NumberColumn(
-                        format="%.1f", alignment="center"
-                    )
-                    if col in ["PRCP", "prcp"]
-                    else st.column_config.Column(
-                        alignment="center",  # Centers text perfectly
-                        width=None,  # Keeps columns tightly packed
-                    )
-                )
-                for col in df_display.columns
-            }
-
-            #            sty_report = df_display.style.apply(style_columns, axis=0)
-            sty_report = df_display.style.apply(style_detection_states, axis=None)
-
-            st.markdown(
-                """
-                **Detection state legend:**  
-                🟩 C = confident/connection day; 🟨 B = bridge day; 🟥 X = break day.
-                """
-            )
-            # Render main table
-            st.dataframe(
-                sty_report,
-                column_config=configs,
-                width="stretch",
-            )
+            df_display = create_and_print_raw_data_table(
+                rec_norm, 
+                pt_manual, pt_mini_manual, pt_pm, 
+                pt_edge, edge_recs_per_day, 
+                weather_by_type)
 
         with st.expander("Detection state debug table"):
             state_debug = build_detection_state_debug_table(df_display)
