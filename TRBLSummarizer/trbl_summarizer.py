@@ -303,7 +303,7 @@ FIG_FOLDER = "Figures/"
 FIGURE_DIR = Path(__file__).parents[0] / FIG_FOLDER
 ERROR_FILE = Path(__file__).parents[0] / "error.txt"
 WEATHER_FILE = DATA_DIR / "weather_history.csv"
-RATIOS_FILE = DATA_DIR / "nestling_to_female_ratios.csv"
+BREEDING_METRICS_FILE = DATA_DIR / "trbl_breeding_metrics.csv"
 ALL_SHEET_HEADER_SIZE = 2  # number of rows to skip over in the All file
 
 PULSE_COUNT = "pulse_count"
@@ -498,25 +498,16 @@ def load_all_file():
     return pd.read_csv(INPUT_CSV, skiprows=ALL_SHEET_HEADER_SIZE, encoding="utf-8-sig")
 
 
-def get_target_sites() -> list:
+def get_target_sites() -> pd.DataFrame:
     # Load the list of unique site names, keep just the 'Name' column, and then convert that to a list
-    # all_sites = pd.read_csv(ALL_FILE, usecols = ["Name", "Skip Site", "Comment for Skip Site"], skiprows=SHEET_HEADER_SIZE)
     all_sites_and_cols = load_all_file()
+
+    cols_to_keep = ["Name", "Skip Site", "breeding_group_id", "is_primary_in_breeding_group", "redundant_of_aru_id"]
+    all_sites = all_sites_and_cols[cols_to_keep].copy()
     
-    #TODO Update this to the new duplicate logic
-    all_sites = all_sites_and_cols[["Name", "Skip Site", "comment_for_breeding_group"]]
-    # Clean it up. Only keep names that start with a 4-digit number and are not to be skipped.
-    filtered_sites = all_sites.loc[
-        (all_sites["Skip Site"] != "Y") & (all_sites["Name"].str.startswith("20")),
-        "Name",
-    ].tolist()
-
-    if len(filtered_sites):
-        filtered_sites.sort()
-    else:
-        show_error("No site files found")
-
-    return filtered_sites
+    # There used to be error handling here, but at this point the table is fully validated so error
+    # handling is unnecessary. But if we want to process the site list at all, this is the place to do it.
+    return all_sites
 
 
 def fix_bad_values(df: pd.DataFrame):
@@ -4027,7 +4018,7 @@ def show_station_info(site: pd.DataFrame):
 
     with col:
         st.caption(
-            f"About this site: [Open in Google Maps]({map}), elevation {alt} m, {rec_count} recordings.",
+            f"[Open in Google Maps]({map}), elevation {alt} m, {rec_count} recordings.",
         )
 
 
@@ -4106,38 +4097,136 @@ def get_first_and_last_dates(pt_site: pd.DataFrame) -> dict:
     return output
 
 
-def get_ratio(site):
+@st.cache_data
+def read_breeding_metrics_file() -> pd.DataFrame:
     """
-    Read the ratios file and retrieve the value for this site
+    Read the breeding metrics file and return a dataframe, although this is one line doing it this way
+    allows the caching.
     """
-    all_ratios = pd.read_csv(RATIOS_FILE)
-    ratio_rows = all_ratios[all_ratios["Site_Name"] == site]
-    if len(ratio_rows):
-        ratio_str = "Nestling-to-Female Ratios: "
-        for i, (index, row) in enumerate(ratio_rows.iterrows()):
-            ratio = "n/a" if pd.isna(row["ARI"]) else f"{row['ARI']:.2f}"
-            ratio_str += f"**{row["Pulse_Name"][-2:].capitalize()}**: {ratio}"
-            if i < (len(ratio_rows) - 1): 
-                ratio_str += ",  "
+    all_breeding_data = pd.read_csv(BREEDING_METRICS_FILE)
+    return all_breeding_data
 
-        ratio_str2 = "Nestling-to-Female Ratios: "
-        ratio_str2 += "  \n" if len(ratio_rows) > 1 else ""
-        for i, (index, row) in enumerate(ratio_rows.iterrows()):
-            ratio = "n/a" if pd.isna(row["ARI"]) else f"{row['ARI']:.3f}"
-            ratio = ratio.replace("inf", "∞")
-            ratio_str2 += (
-                f"**{row["Pulse_Name"][-2:].capitalize()}**: {ratio}, "
-                + f"Inc days: {row["Incubation_Days"]} ({row["Female_Detection_Recordings"]} calls), "
-                + f"Brood days: {row["Nestling_Days"]} ({row["Nestling_Detection_Recordings"]} calls), "
-                + f"Status: {row["ARI_Class"]}"
-            )
-            if i < (len(ratio_rows) - 1):
-                ratio_str2 += "  \n"
+def print_breeding_data_table(site, key_dates) -> bool:
+    """
+    Read the breeding metrics file and retrieve the value for this site
+    """
+    DATE_ROW_MAPPING = {
+        PULSE_MC_START: "Prospecting/Settlement Onset",
+        PULSE_INC_START: "Incubation Onset",
+        PULSE_HATCH: "Brooding Onset",
+        PULSE_FIRST_FLDG: "Fledging Onset",
+        PULSE_LAST_FLDG: "Dispersal",
+        ABANDONED: "Abandoned",
+    }
 
+    def format_date(val):
+        if not isinstance(val, pd.Timestamp) or pd.isna(val):
+            return val
+        return "inf" if val.date() == dt(1967, 6, 1).date() else val.strftime("%m/%d/%y")
+
+    # 1. Build Key Dates DataFrame (rows = date labels, cols = P1, P2, ...)
+    profiles = {
+        k.upper(): v for k, v in key_dates.items() if k.lower().startswith("p") and v
+    }
+
+    df_dates = pd.DataFrame({
+        p_id: {
+            label: format_date(p_dict[raw_key])
+            if raw_key in p_dict
+            else ("---" if raw_key == ABANDONED else "ND")
+            for raw_key, label in DATE_ROW_MAPPING.items()
+        }
+        for p_id, p_dict in profiles.items()
+    })
+
+    # 2. Build Breeding Metrics DataFrame (transposed so rows = metrics, cols = P1, P2, ...)
+    all_breeding_data = read_breeding_metrics_file()
+    site_rows = all_breeding_data[all_breeding_data["site"] == site]
+
+    if not site_rows.empty:
+        m = site_rows.drop_duplicates(subset=["pulse"]).copy()
+        m["pulse"] = m["pulse"].str.upper()
+        m = m.set_index("pulse")
+
+        df_metrics = pd.DataFrame({
+            "ARI": pd.to_numeric(m["ari"], errors="coerce").map(
+                lambda x: "" if pd.isna(x) else f"{x:.4f}"
+            ),
+            "ARI reason": m["ari_status"].apply(
+                lambda v: "---" if pd.isna(v) or str(v).strip() == "calculated" else str(v)
+            ),
+            "Async score": pd.to_numeric(m["asynchrony_score"], errors="coerce").map(
+                lambda x: "" if pd.isna(x) else f"{int(x)}"
+            ),
+            "Async reason": m["asynchrony_status"].apply(
+                lambda v: "---" if pd.isna(v) or str(v).strip() == "calculated" else str(v)
+            ),
+            # Add more metric rows here as needed
+        }).T
     else:
-        ratio_str = "None found"
-        ratio_str2 = "None found"
-    return ratio_str2
+        df_metrics = pd.DataFrame()
+
+    # 3. Align columns and stack Key Dates above Breeding Metrics
+    all_pulses = list(dict.fromkeys([*df_dates.columns, *df_metrics.columns]))
+    df_combined = pd.concat([
+        df_dates.reindex(columns=all_pulses, fill_value=""),
+        df_metrics.reindex(columns=all_pulses, fill_value=""),
+    ])
+
+    # Keep top-left header blank, reset index to turn labels into the first column
+    df_display = df_combined.reset_index().rename(columns={"index": ""})
+
+    # 4. Render compact, high-contrast HTML table
+    section_break_idx = len(df_dates) + 1  # Adds a thicker divider between dates & metrics
+
+    html_table = f"""
+    <style>
+        .custom-table {{
+            width: auto;
+            border-collapse: collapse;
+            font-family: sans-serif;
+            font-size: 10.5px;
+            line-height: 1.2;
+            color: #111111;
+            background-color: #FFFFFF;
+        }}
+        .custom-table th {{
+            background-color: #E5E7EB;
+            color: #111111;
+            font-weight: 700;
+            text-align: center;
+            padding: 3px 8px;
+            border: 1px solid #9CA3AF;
+            white-space: nowrap;
+        }}
+        .custom-table td {{
+            text-align: center;
+            padding: 2px 8px;
+            border: 1px solid #9CA3AF;
+            color: #111111;
+            white-space: nowrap;
+        }}
+        /* Left-align the first column (row labels) */
+        .custom-table th:first-child,
+        .custom-table td:first-child {{
+            text-align: left;
+            font-weight: 400;
+            padding-right: 16px; /* Optional extra breathing room after labels */
+        }}
+        .custom-table tr:nth-child(even) {{
+            background-color: #F9FAFB;
+        }}
+        /* Visual divider separating Key Dates from Breeding Metrics */
+        .custom-table tbody tr:nth-child({section_break_idx}) td {{
+            border-top: 2px solid #4B5563;
+        }}
+    </style>
+    {df_display.to_html(index=False, classes="custom-table", escape=False)}
+    """
+
+    st.html(html_table)
+
+    return True  # Return True if the table was successfully displayed
 
 
 def do_pattern_matching(
@@ -4453,6 +4542,49 @@ def classify_effort_adjusted_day(
 
 
 
+def get_duplicate_sites(site_name: str, all_site_data: pd.DataFrame) -> dict:
+    """
+    Given a site name and the dataframe containing alll the site columns, return a list of all the 
+    sites that are duplicates of that site, based on the columns:
+    breeding_group_id	is_primary_in_breeding_group	redundant_of_aru_id
+
+    if there is a breeding_group_id, then
+       make a dictionary of all the sites that have the same breeding_group_id, and return that dictionary
+    if there is no breeding_group_id, then return an empty dict
+    """
+    site_row = all_site_data[all_site_data["Name"] == site_name]
+    if not site_row.empty:
+        breeding_group_id = site_row.iloc[0]["breeding_group_id"]
+        if pd.notna(breeding_group_id):
+            duplicate_sites = all_site_data[
+                all_site_data["breeding_group_id"] == breeding_group_id
+            ]
+            return duplicate_sites.to_dict(orient="records")
+    return {}
+
+def format_duplicate_site_string(duplicate_sites:dict) -> str:
+    """
+    Given a dictionary of duplicate sites, return a string that lists the names of the duplicate sites, 
+    and whether they are primary or redundant, and their ARU ID.
+    """
+    if not duplicate_sites:
+        return "No duplicate sites found."
+    
+    site_strings = []
+    for site in duplicate_sites:
+        name = site.get("Name", "Unknown")
+        primary = site.get("is_primary_in_breeding_group", False)
+        aru_id = site.get("redundant_of_aru_id", "N/A")
+        if primary:
+            status = " (Primary)"
+        elif pd.notna(aru_id):
+            status = " (Redundant)"
+        else:
+            status = ""
+
+        site_strings.append(f"{name}{status}")
+    
+    return "Part of set: " + "; ".join(site_strings)
 
 # ===========================================================================================================
 # ===========================================================================================================
@@ -4475,7 +4607,8 @@ def main():
 
     # Get the list of sites that we're going to do reports for, and then remove all the other data
     with timed("Clean data"):
-        site_list = get_target_sites()
+        all_site_data =  get_target_sites()
+        site_list = all_site_data["Name"].unique().tolist()
 
     save_files = False
     save_composite = False
@@ -4635,22 +4768,19 @@ def main():
                 unsafe_allow_html=True,
             )
 
-        #TODO Update this for the new duplicate logic
-        # if not pd.isna(summary_row["Skip Site"].item()):
-        #     st.write(
-        #         f":red-background[Duplicate site: {summary_row['Comment for Skip Site'].item()}]"
-        #     )
+        duplicate_sites = get_duplicate_sites(site, all_site_data)
+        if duplicate_sites:
+            duplicate_site_string = format_duplicate_site_string(duplicate_sites)
+            st.write(
+                f":red-background[{duplicate_site_string}]"
+            )
 
         if len(error_msgs):
             for error_msg in error_msgs:
                 st.write(f":red-background[{error_msg}]")
 
         if not make_all_graphs and show_station_info_checkbox:
-                show_station_info(summary_row)
-            
-            #TODO Re-enable this when the ratio calculation is fully implemented
-            # ratio_str = get_ratio(site)
-            # st.success(f"{ratio_str}")
+            show_station_info(summary_row)
 
         # list of month positions in the graphs
         month_locs = {}
@@ -4955,90 +5085,25 @@ def main():
             st.dataframe(state_debug, width="stretch")
 
         with st.expander("See overview of dates"):
-            def clean_and_substitute(val):
-                if pd.isna(val) or not isinstance(val, pd.Timestamp):
-                    return val
-                # Catch and flag the default inf date, otherwise format to MM/DD/YY
-                return (
-                    "inf"
-                    if val.date() == dt(1967, 6, 1).date()
-                    else val.strftime("%m/%d/%y")
-                )
+            site = df_site.iloc[0]["site"]
+            breeding_data_available = print_breeding_data_table(site, key_dates)
+            if not breeding_data_available:
+                st.write("No breeding metrics data available for this site.")
 
-            DATE_ROW_MAPPING = {
-                PULSE_MC_START: "Prospecting/Settlement Onset",
-                PULSE_INC_START: "Incubation Onset",
-                PULSE_HATCH: "Brooding Onset",
-                PULSE_FIRST_FLDG: "Fledging Onset",
-                PULSE_LAST_FLDG: "Dispersal",
-                ABANDONED: "Abandoned",  # Always locked at the bottom
-            }
-
-            # Filter out empty profiles and convert directly to a mapped DataFrame
-            profiles = {k: v for k, v in key_dates.items() if k.startswith("p") and v}
-
-            # 2. Rebuild the data structured exactly to your rules
-            structured_data = {}
-            for p_id, p_dict in profiles.items():
-                structured_data[p_id] = {}
-
-                # Loop through your master mapping to guarantee order and catch missing data
-                for raw_key, readable_label in DATE_ROW_MAPPING.items():
-                    if raw_key in p_dict:
-                        # Format the timestamp immediately
-                        structured_data[p_id][readable_label] = clean_and_substitute(
-                            p_dict[raw_key]
-                        )
-                    else:
-                        # If the key doesn't exist, fill it with "ND"
-                        structured_data[p_id][readable_label] = (
-                            "---"
-                            if readable_label == DATE_ROW_MAPPING[ABANDONED]
-                            else "ND"
-                        )
-
-            df_dates = pd.DataFrame(structured_data)
-            df_display = df_dates.reset_index().rename(columns={"index": "Key Dates"})
-
-            # Map the formatting
-            df_display = df_display.map(clean_and_substitute)
-
-            profile_configs = {}
-            for col in df_display.columns:
-                if col == "Key Dates":
-                    profile_configs[col] = st.column_config.Column(
-                        label="",  # Keeps the top-left header cell clean/blank
-                        width="medium",  # Options: "small", "medium", "large", or a specific pixel string like "200px"
-                        alignment="left",  # Left-aligned text is much easier to read for metrics
-                    )
-                else:
-                    profile_configs[col] = st.column_config.Column(
-                        alignment="center", width=100
-                    )
-            sty_report = df_display.style.apply(style_columns, axis=0)
-
-            # Display text summaries and the formatted profile matrix
-            st.write(
-                f"**First Recording:** {clean_and_substitute(key_dates['First Recording'])}"
-            )
-            st.write(
-                f"**Last Recording:** {clean_and_substitute(key_dates['Last Recording'])}"
-            )
-            st.dataframe(
-                sty_report,
-                column_config=profile_configs,
-                width="content",
-            )
 
         # Scan the list of tags and flag any where there is "---" for the value.
         if container_mid.checkbox("Show errors", value=True):
             check_tags(df_site)
 
         if st.button("Clear cache"):
-            get_target_sites().clear()
+            load_all_file.clear()
+            load_summary_data.clear()
             clean_data.clear()
-            # load_data.clear()
+            load_recordings_hourly.clear()
             load_weather_data_from_file.clear()
+            read_breeding_metrics_file.clear()
+            load_data_for_site.cache_clear()
+            _event_marker_ink_bounds.cache_clear()
 
         plt.close("all")
 
